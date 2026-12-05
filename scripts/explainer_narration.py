@@ -191,12 +191,12 @@ def narration_args(project, audit=False, autofix=False):
     """Measure-only audits must never acquire an implicit autofix prerequisite."""
     args = ["run", str(project)]
     if autofix:
-        args += ["autofix", "report", "export", "--options",
+        args += ["autofix", "report", "--options",
                  json.dumps({"autofix": {"takes": 1, "retakes": 0}})]
     elif audit:
-        args += ["audit", "export", "--skip", "autofix"]
+        args += ["audit", "--skip", "autofix"]
     else:
-        args += ["narrate", "export"]
+        args += ["narrate"]
     return args + ["--accept-draft", "--no-adopt"]
 
 
@@ -291,6 +291,7 @@ def verify_generic_export(project, audit_summary=None):
                 measurement.get("metrics") != audit_summary["metrics"])):
             raise ValueError("Generic narration export does not bind the verified pronunciation measurement")
     return {"status": "current_export_validated", "manifest": str(path.relative_to(project.root)),
+            "transcript": str((path.parent / manifest["script"]).relative_to(project.root)),
             "manifest_sha256": sha(path), "voice_approval": "PENDING",
             "pronunciation_approval": (current or {}).get("approval"),
             "measurement": (current or {}).get("measurement")}
@@ -300,16 +301,20 @@ def command(args, log_root, name):
     started = time.time()
     process = subprocess.run([sys.executable, "-m", "speechkit_narrate", "--json", *args],
                              capture_output=True, text=True)
-    (log_root / (name + ".stdout.json")).write_text(process.stdout)
-    (log_root / (name + ".stderr.log")).write_text(process.stderr)
+    result_path = log_root / (name + ".stdout.json")
+    log_path = log_root / (name + ".stderr.log")
+    result_path.write_text(process.stdout, encoding="utf-8")
+    log_path.write_text(process.stderr, encoding="utf-8")
     try:
         result = json.loads(process.stdout)
     except json.JSONDecodeError:
-        raise RuntimeError(f"{name}: no structured result; exit {process.returncode}") from None
+        raise RuntimeError(f"{name}: no structured result (exit {process.returncode}). See {log_path}") from None
     if process.returncode or result.get("ok") is not True or result.get("stopped") or any(
             s.get("action") in ("failed", "blocked") for s in result.get("steps", [])):
-        raise RuntimeError(f"{name} failed: {result}")
-    return {"command": args, "returncode": process.returncode, "seconds": time.time() - started, "result": result}
+        detail = str(result.get("error") or f"exit {process.returncode}")[:300]
+        raise RuntimeError(f"{name} failed ({detail}). See {result_path} and {log_path}")
+    return {"stage": name, "seconds": time.time() - started,
+            "result_path": str(result_path), "log_path": str(log_path)}
 
 
 def main(argv=None):
@@ -326,7 +331,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     package = read_package(args.input_package)
     out = args.output_root.resolve()
-    previous = json.loads((out / "run_status.json").read_text()) if (out / "run_status.json").is_file() else {}
+    from speechkit_narrate.locking import project_lock
+    with project_lock(out):
+        return run(args, package, out)
+
+
+def run(args, package, out):
+    checkpoint = out / "run_status.json"
+    previous = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
     if args.stage == "validate" and not (args.audit or args.autofix):
         args.audit = previous.get("audit_mode") == "measure_only"
         args.autofix = previous.get("audit_mode") == "autofix_bounded"
@@ -342,7 +354,7 @@ def main(argv=None):
     if args.stage == "validate":
         state["stages"] = previous.get("stages", [])
         state["validation_runs"] = previous.get("validation_runs", 0) + 1
-    write_json(out / "run_status.json", state)
+    write_json(checkpoint, state)
     try:
         if not (project / "project.json").exists():
             source = out / "source_cues.json"
@@ -369,9 +381,9 @@ def main(argv=None):
         watches = watch_plan(watchlist, project, mapping) if watchlist.is_file() else None
         if watches:
             write_json(out / "pronunciation_watch.json", watches)
-        if args.stage == "script":
-            state.update(status="script_validated", cue_count=mapping["cue_count"])
-        else:
+        state.update(status="script_validated", last_completed_stage="script", cue_count=mapping["cue_count"])
+        write_json(checkpoint, state)
+        if args.stage != "script":
             if args.stage == "narrate":
                 if args.audit or args.autofix:
                     audit_settings = {"watch": watches["audit_watch"]}
@@ -386,9 +398,12 @@ def main(argv=None):
                 mapping = cue_mapping(package, project)
                 write_json(out / "cue_mapping.json", mapping)
             audio = verify_native_audio(project, mapping)
-            write_json(out / "raw_audio_manifest.json", audio)
+            native_manifest = out / "raw_audio_manifest.json"
+            write_json(native_manifest, audio)
             state.update(status="native_audio_validated", cue_count=audio["cue_count"],
-                         human_listening_review="PENDING", alignment_review="PENDING")
+                         last_completed_stage="synthesis", human_listening_review="PENDING",
+                         alignment_review="PENDING", native_manifest=str(native_manifest))
+            write_json(checkpoint, state)
             summary = None
             if args.audit or args.autofix:
                 watches = watch_plan(watchlist, project, mapping)
@@ -397,16 +412,26 @@ def main(argv=None):
                 write_json(out / "pronunciation_audit_summary.json", summary)
                 state["audit_summary_sha256"] = sha(out / "pronunciation_audit_summary.json")
                 state["audit_coverage"] = summary["status"]
+                state["last_completed_stage"] = "audit"
+                write_json(checkpoint, state)
+            if args.stage == "narrate":
+                # The native clips have been verified. Export consumes those clips without scheduling narration again.
+                state["stages"].append(command(["run", str(project), "--only", "export",
+                                                "--accept-draft", "--no-adopt"], log_root, "export"))
             exported = verify_generic_export(project, summary)
             write_json(out / "generic_export_validation.json", exported)
             state["generic_export_validation_sha256"] = sha(out / "generic_export_validation.json")
-            state["generic_export_status"] = exported["status"]
-        write_json(out / "run_status.json", state)
-        print(json.dumps({"status": state["status"], "cue_count": state["cue_count"], "root": str(out)}))
+            state.update(last_completed_stage="export", generic_export_status=exported["status"],
+                         export_manifest=str(project / exported["manifest"]),
+                         transcript=str(project / exported["transcript"]))
+        write_json(checkpoint, state)
+        receipt = {key: state[key] for key in ("status", "cue_count", "last_completed_stage",
+                                               "native_manifest", "export_manifest", "transcript") if key in state}
+        print(json.dumps({**receipt, "root": str(out), "checkpoint": str(checkpoint)}))
         return 0
     except Exception as error:
         state.update(status="failed", error=f"{type(error).__name__}: {error}")
-        write_json(out / "run_status.json", state)
+        write_json(checkpoint, state)
         raise
 
 
