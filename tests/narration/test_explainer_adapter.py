@@ -1,11 +1,13 @@
 """Cue provenance remains exact across regenerated positional SpeechKit IDs."""
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 from speechkit_narrate.project import Project
@@ -86,7 +88,7 @@ class ExplainerMappingTests(unittest.TestCase):
 
     def test_measure_only_command_explicitly_skips_autofix(self):
         args = adapter.narration_args(self.root, audit=True)
-        self.assertEqual(args[:4], ['run', str(self.root), 'audit', 'export'])
+        self.assertEqual(args[:3], ['run', str(self.root), 'audit'])
         self.assertIn('--skip', args)
         self.assertEqual(args[args.index('--skip') + 1], 'autofix')
         self.assertNotIn('--options', args)
@@ -162,6 +164,55 @@ class ExplainerExportValidationTests(_Scratch):
         self.assertEqual(state["status"], "failed")
         self.assertIn("export input identity changed", state["error"])
         self.assertFalse((output / "generic_export_validation.json").exists())
+
+    def test_interrupted_export_resumes_from_verified_native_audio(self):
+        from speechkit_narrate import audio
+
+        output = self.tmp / "adapter-resume"
+        project_root = output / "project"
+        shutil.copytree(self.project.root, project_root)
+        project = Project(project_root)
+        shutil.rmtree(project.p("out_narration"))
+        package = {"schema_version": 1, "title": "Test Text", "cue_count": 1, "scenes": [{
+            "id": "scene-a", "cues": [{"id": "cue-a", "scene_id": "scene-a", "text": "MCP sends JSON."}],
+        }]}
+        source = self.tmp / "resume-source.json"
+        adapter.write_json(source, package)
+        adapter.write_json(output / "adapter_source.json", package)
+        checkpoint = output / "run_status.json"
+        original_clips = {p.name: (adapter.sha(p), p.stat().st_mtime_ns) for p in project.p("speech").iterdir()}
+        export_attempts = 0
+
+        def run_stage(args, _log_root, name):
+            nonlocal export_attempts
+            if name == "export":
+                export_attempts += 1
+                self.assertEqual(args[2:4], ["--only", "export"])
+                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                self.assertEqual(saved["last_completed_stage"], "synthesis")
+                self.assertTrue(Path(saved["native_manifest"]).is_file())
+                if export_attempts == 1:
+                    raise KeyboardInterrupt()
+                audio.export(project, log=quiet)
+            return {"stage": name}
+
+        args = ["--input-package", str(source), "--output-root", str(output)]
+        stdout = io.StringIO()
+        with mock.patch.object(adapter, "command", side_effect=run_stage), redirect_stdout(stdout):
+            with self.assertRaises(KeyboardInterrupt):
+                adapter.main(args)
+            self.assertFalse((project.p("out_narration") / "manifest.json").exists())
+            self.assertEqual(adapter.main(args), 0)
+
+        receipt = json.loads(stdout.getvalue())
+        manifest_path = Path(receipt["export_manifest"])
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["last_completed_stage"], "export")
+        self.assertIn("MCP sends JSON.", Path(receipt["transcript"]).read_text(encoding="utf-8"))
+        self.assertTrue((manifest_path.parent / manifest["chapters"][0]["audio"]).is_file())
+        self.assertEqual(original_clips, {
+            p.name: (adapter.sha(p), p.stat().st_mtime_ns) for p in project.p("speech").iterdir()
+        })
 
     def test_current_export_binds_verified_measurement_and_stays_pending(self):
         from speechkit_narrate import audio

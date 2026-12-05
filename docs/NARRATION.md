@@ -103,6 +103,12 @@ Invoke-NarrationPipeline .\projects\guide -AcceptDraft
 
 Add `--json` anywhere for one JSON object on stdout (logs on stderr).
 
+### Resume an authored explainer
+
+The authored cue adapter in `scripts/explainer_narration.py` records verified stages in `run_status.json` under the output root. After an interruption, rerun the same command with the same input package, voice profile, and output root. SpeechKit checks the existing clips, and the adapter validates them before running export.
+
+The command prints a compact JSON receipt with the checkpoint, export manifest, and transcript paths. Full stage output is saved under `logs/` in the output root.
+
 ## Stages
 
 | Stage | Reads | Writes |
